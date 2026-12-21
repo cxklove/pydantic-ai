@@ -16,7 +16,15 @@ import pytest
 from pydantic import JsonValue
 
 from pydantic_ai import Agent, ModelRetry
-from pydantic_ai.messages import ModelMessage, NativeToolCallPart, NativeToolReturnPart, ToolReturn, UserPromptPart
+from pydantic_ai.messages import (
+    ModelMessage,
+    NativeToolCallPart,
+    NativeToolReturnPart,
+    TextPart,
+    ToolReturn,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.models.function import (
     AgentInfo,
     BuiltinToolCallsReturns,
@@ -218,6 +226,94 @@ def compared(entry: Item | TurnSummary) -> Item | TurnSummary:
     for name in KNOWN_LIVE_ONLY:
         shown[name] = getattr(unset, name)
     return replace(entry, **shown)
+
+
+@pytest.mark.parametrize('retry', [False, True], ids=['success', 'model-retry'])
+def test_resume_preserves_the_tool_result_in_the_next_request(make_web: MakeWeb, retry: bool) -> None:
+    """A fresh shell opens the saved turn. Its first request must include the history the browser shows."""
+    requests: list[list[tuple[str, str]]] = []
+    answer = 'Please check the number.' if retry else 'Found it.'
+
+    def history(messages: Sequence[ModelMessage]) -> list[tuple[str, str]]:
+        items: list[tuple[str, str]] = []
+        for message in messages:
+            for part in message.parts:
+                if isinstance(part, UserPromptPart):
+                    assert isinstance(part.content, str)
+                    items.append(('user', part.content))
+                elif isinstance(part, ToolReturnPart):
+                    assert part.outcome == ('retried' if retry else 'success')
+                    assert isinstance(part.content, str)
+                    items.append((part.tool_call_id, part.content))
+                elif isinstance(part, TextPart):
+                    items.append(('assistant', part.content))
+        return items
+
+    def transcript(entries: Sequence[Item | TurnSummary]) -> list[tuple[str, str]]:
+        # The browser fills the original tool card with the result, and adds a usage line per turn.
+        items: list[tuple[str, str]] = []
+        for item in entries:
+            if isinstance(item, Item):
+                if item.kind == 'tool':
+                    assert item.state == ('error' if retry else 'done')
+                    items.append((item.id, item.text))
+                else:
+                    items.append((item.kind, item.text))
+        return items
+
+    async def record(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str | DeltaToolCalls]:
+        requests.append(history(messages))
+        if len(requests) == 1:
+            yield {0: DeltaToolCall(name='lookup', json_args='{}', tool_call_id='lookup-1')}
+        else:
+            yield answer if len(requests) == 2 else 'Resumed.'
+
+    def lookup() -> str:
+        if retry:
+            raise ModelRetry('Unknown order.')
+        return 'order 42'
+
+    url = f'/ws?token={TOKEN}&protocol={PROTOCOL}'
+    first = make_web(Agent(FunctionModel(stream_function=record), tools=[lookup]))
+    with first.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        receive_until(socket, Snapshot)
+        running = first.run()
+        assert first.post('/api/input', {'text': 'Find my order.'}).status_code == 200
+        live, _ = receive_until(socket, TurnEnded)
+        receive_until(socket, SessionsChanged)
+        conversation_id = first.shell.session.conversation_id
+        first.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    prompt = [('user', 'Find my order.')]
+    result = [*prompt, ('lookup-1', 'Unknown order.' if retry else 'order 42')]
+    completed = [*result, ('assistant', answer)]
+    assert requests == [prompt, result]
+    assert transcript(live_transcript(live)) == completed
+
+    resumed = make_web(Agent(FunctionModel(stream_function=record), tools=[lookup]))
+    saved = resumed.portal.call(lambda: resumed.shell.sessions.store.get(conversation_id=conversation_id))
+    assert history(saved.messages) == completed
+    with resumed.client.websocket_connect(url, headers={'origin': 'http://testserver'}) as socket:
+        receive_until(socket, Snapshot)
+        running = resumed.run()
+        assert resumed.post(f'/api/sessions/{conversation_id}/open').status_code == 200
+        _, snapshot = receive_until(socket, Snapshot)
+        assert snapshot.session.id == conversation_id
+        assert transcript(snapshot.items) == completed
+        assert resumed.post('/api/input', {'text': 'Which order?'}).status_code == 200
+        live, _ = receive_until(socket, TurnEnded)
+        receive_until(socket, SessionsChanged)
+        resumed.post('/api/input', {'text': '/exit'})
+        assert running.result(timeout=READINESS_WAIT_TIMEOUT) == 'exit'
+
+    # The final answer is visible and saved, but did not exist when the model received the follow-up.
+    follow_up = [*completed, ('user', 'Which order?')]
+    assert requests == [prompt, result, follow_up]
+    finished = [*follow_up, ('assistant', 'Resumed.')]
+    assert transcript([*snapshot.items, *live_transcript(live)]) == finished
+    saved = resumed.portal.call(lambda: resumed.shell.sessions.store.get(conversation_id=conversation_id))
+    assert history(saved.messages) == finished
 
 
 @pytest.mark.moves_cache_prefix(reason='`/set run.code_mode true` between the turns replaces the offered tools')

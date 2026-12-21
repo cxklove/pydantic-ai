@@ -184,6 +184,7 @@ def static_dir(tmp_path: Path) -> Path:
 def make_web(tmp_path: Path) -> Iterator['MakeWeb']:
     made_webs: list[Web] = []
     portals: list[AbstractContextManager[BlockingPortal]] = []
+    static = static_dir(tmp_path)
 
     def make(
         agent: Agent[None, str], settings: dict[str, JsonValue] | None = None, extra: Sequence[PluginSettings] = ()
@@ -213,7 +214,7 @@ def make_web(tmp_path: Path) -> Iterator['MakeWeb']:
         [entry] = [entry for entry in shell.loader.entries() if entry.name == 'web']
         plugin = entry.loaded.plugin if entry.loaded else None
         assert isinstance(plugin, WebPlugin)
-        client = TestClient(create_app(service=plugin.service, token=TOKEN, hosts=HOSTS, static=static_dir(tmp_path)))
+        client = TestClient(create_app(service=plugin.service, token=TOKEN, hosts=HOSTS, static=static))
         client.portal = portal
         made = Web(shell=shell, plugin=plugin, client=client, portal=portal)
         made_webs.append(made)
