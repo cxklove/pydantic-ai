@@ -15,7 +15,8 @@ from dataclasses import KW_ONLY, dataclass, replace
 from typing import Any, ClassVar, Generic, Literal, NotRequired, TypeVar
 
 import pytest
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+from pydantic.alias_generators import to_camel
 from typing_extensions import TypedDict
 
 from pydantic_ai import Agent, AgentRunResultEvent, ModelRetry, RunContext, Tool, ToolKind, ToolOutput, tools
@@ -177,6 +178,32 @@ def test_typed_args_validates_complete_arguments_only() -> None:
     assert LookupCallPart('lookup', {'quantity': 2}).typed_args is None
     assert LookupCallPart('lookup', '[1]').typed_args is None
     assert LookupCallPart('lookup').typed_args is None
+
+
+class OrderArgs(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, validate_by_alias=False, validate_by_name=True)
+    order_id: int
+
+
+class OrderCallPart(ToolCallPart[OrderArgs], kind=ToolKind('test', 'order', args=OrderArgs)):
+    pass
+
+
+@pytest.mark.parametrize('args', [{'orderId': 42}, '{"orderId": 42}', {'order_id': 42}, '{"order_id": 42}'])
+def test_typed_args_preserve_aliases_across_history_round_trip(args: dict[str, int] | str) -> None:
+    response = ModelResponse(parts=[ToolCallPart('order', args, tool_kind='test.order')])
+    for message in (response, _round_trip([response])[0]):
+        (part,) = message.parts
+        assert isinstance(part, OrderCallPart)
+        assert part.typed_args == OrderArgs(order_id=42)
+        assert part.args == args
+
+
+def test_typed_args_prefer_the_declared_validation_and_reject_incomplete_aliases() -> None:
+    assert OrderCallPart('order', {'order_id': 42, 'orderId': 7}).typed_args == OrderArgs(order_id=42)
+    assert OrderCallPart('order', {'order_id': 'invalid', 'orderId': 7}).typed_args is None
+    assert OrderCallPart('order', '{"orderId":').typed_args is None
+    assert OrderCallPart('order', {'orderId': 'invalid'}).typed_args is None
 
 
 def test_typed_args_on_a_base_part_is_the_arguments_dictionary() -> None:

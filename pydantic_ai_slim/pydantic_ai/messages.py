@@ -2354,12 +2354,18 @@ class ToolKind(Generic[ArgsT_co, ContentT_co, MetadataT_co]):
 
 
 def _validate_args(adapter: pydantic.TypeAdapter[Any], args: str | Mapping[str, Any] | None) -> Any:
-    try:
-        if isinstance(args, str) and args:
-            return adapter.validate_json(args)
-        return adapter.validate_python(args or {})
-    except pydantic.ValidationError:
-        return None
+    # Prefer the declared validation rules. The model may use schema aliases even when a
+    # Python caller would populate the arguments by field name only.
+    for by_alias in (None, True):
+        try:
+            if isinstance(args, str) and args:
+                return adapter.validate_json(args, by_alias=by_alias)
+            return adapter.validate_python(args or {}, by_alias=by_alias)
+        except pydantic.ValidationError as exc:
+            # A partial JSON stream or a value rejected by a validator needs no second pass.
+            if by_alias or not any(error['type'] == 'missing' for error in exc.errors(include_input=False)):
+                break
+    return None
 
 
 _DICT_ARGS_TA = pydantic.TypeAdapter(dict[str, Any])
